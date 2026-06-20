@@ -5,6 +5,8 @@ use soroban_sdk::{
 };
 
 const FEE_DENOMINATOR: i128 = 10_000;
+/// Timelock delay in ledgers (~5 seconds each; 120 ledgers ≈ 10 minutes).
+const UNPAUSE_TIMELOCK_LEDGERS: u32 = 120;
 
 #[contracttype]
 #[derive(Clone)]
@@ -20,6 +22,8 @@ pub enum DataKey {
     PlatformFeeBalance(Address),
     DevicePrice(Symbol),
     DeviceOwner(Symbol),
+    Paused,
+    UnpauseAfter,
 }
 
 #[contract]
@@ -99,6 +103,55 @@ impl IotContract {
             .get(&DataKey::DeviceOwner(device_id))
     }
 
+    /// Returns true if the contract is currently paused.
+    pub fn is_paused(env: Env) -> bool {
+        env.storage()
+            .instance()
+            .get(&DataKey::Paused)
+            .unwrap_or(false)
+    }
+
+    /// Pause the contract immediately. Only admin.
+    pub fn pause(env: Env, admin: Address) {
+        Self::require_admin(env.clone(), admin);
+        env.storage().instance().set(&DataKey::Paused, &true);
+        // Clear any pending unpause schedule
+        env.storage().instance().remove(&DataKey::UnpauseAfter);
+        env.events()
+            .publish((symbol_short!("Paused"),), env.ledger().sequence());
+    }
+
+    /// Schedule an unpause after a timelock delay. Only admin.
+    /// The actual unpause takes effect once `unpause_execute` is called after
+    /// the delay has elapsed.
+    pub fn unpause_schedule(env: Env, admin: Address) {
+        Self::require_admin(env.clone(), admin);
+        if !Self::is_paused(env.clone()) {
+            panic!("not paused");
+        }
+        let ready_at = env.ledger().sequence() + UNPAUSE_TIMELOCK_LEDGERS;
+        env.storage()
+            .instance()
+            .set(&DataKey::UnpauseAfter, &ready_at);
+    }
+
+    /// Execute the unpause after the timelock has elapsed. Only admin.
+    pub fn unpause(env: Env, admin: Address) {
+        Self::require_admin(env.clone(), admin);
+        let ready_at: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::UnpauseAfter)
+            .unwrap_or_else(|| panic!("unpause not scheduled"));
+        if env.ledger().sequence() < ready_at {
+            panic!("timelock not elapsed");
+        }
+        env.storage().instance().set(&DataKey::Paused, &false);
+        env.storage().instance().remove(&DataKey::UnpauseAfter);
+        env.events()
+            .publish((symbol_short!("Unpaused"),), env.ledger().sequence());
+    }
+
     /// Process payment for device access, sending net revenue to the owner and retaining platform fees.
     pub fn request_access(
         env: Env,
@@ -107,6 +160,10 @@ impl IotContract {
         token: Address,
         amount: i128,
     ) -> bool {
+        if Self::is_paused(env.clone()) {
+            panic!("contract is paused");
+        }
+
         user.require_auth();
 
         let price = Self::get_device_price(env.clone(), device_id.clone());
@@ -202,7 +259,7 @@ impl IotContract {
 #[cfg(test)]
 mod test {
     use super::*;
-    use soroban_sdk::{testutils::Address as _, token, Address, Env};
+    use soroban_sdk::{testutils::{Address as _, Ledger}, token, Address, Env};
 
     fn setup() -> (
         Env,
@@ -305,5 +362,100 @@ mod test {
 
         assert_eq!(token_client.balance(&recipient), 50);
         assert_eq!(client.get_platform_fee_balance(&token_id), 0);
+    }
+
+    // ── Pause tests ──────────────────────────────────────────────────────────
+
+    #[test]
+    fn test_pause_blocks_request_access() {
+        let (env, client, token_id, asset_client, admin) = setup();
+        let device_id = symbol_short!("device1");
+        let owner = Address::generate(&env);
+        let user = Address::generate(&env);
+        client.init_device(&device_id, &1000i128, &owner);
+        asset_client.mint(&user, &1000i128);
+
+        client.pause(&admin);
+        assert!(client.is_paused());
+
+        let result = client.try_request_access(&device_id, &user, &token_id, &1000i128);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_read_functions_allowed_when_paused() {
+        let (env, client, token_id, _, admin) = setup();
+        let device_id = symbol_short!("device1");
+        let owner = Address::generate(&env);
+        client.init_device(&device_id, &500i128, &owner);
+
+        client.pause(&admin);
+
+        // Read-only calls must succeed while paused
+        assert_eq!(client.get_device_price(&device_id), 500);
+        assert!(client.get_device_owner(&device_id).is_some());
+        assert_eq!(client.get_platform_fee_balance(&token_id), 0);
+        assert!(client.is_paused());
+    }
+
+    #[test]
+    fn test_unpause_timelock() {
+        let (env, client, _, _, admin) = setup();
+
+        client.pause(&admin);
+        client.unpause_schedule(&admin);
+
+        // Attempting unpause before timelock elapses must fail
+        let early = client.try_unpause(&admin);
+        assert!(early.is_err());
+
+        // Advance ledger past the timelock
+        env.ledger().set_sequence_number(
+            env.ledger().sequence() + UNPAUSE_TIMELOCK_LEDGERS,
+        );
+
+        client.unpause(&admin);
+        assert!(!client.is_paused());
+    }
+
+    #[test]
+    fn test_unpause_without_schedule_fails() {
+        let (_env, client, _, _, admin) = setup();
+        client.pause(&admin);
+
+        // unpause without calling unpause_schedule first must fail
+        let result = client.try_unpause(&admin);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_non_admin_cannot_pause() {
+        let (env, client, _, _, _) = setup();
+        let attacker = Address::generate(&env);
+
+        let result = client.try_pause(&attacker);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_payment_works_after_unpause() {
+        let (env, client, token_id, asset_client, admin) = setup();
+        let token_client = token::Client::new(&env, &token_id);
+        let device_id = symbol_short!("device1");
+        let owner = Address::generate(&env);
+        let user = Address::generate(&env);
+        client.init_device(&device_id, &1000i128, &owner);
+        asset_client.mint(&user, &1000i128);
+
+        client.pause(&admin);
+        client.unpause_schedule(&admin);
+        env.ledger().set_sequence_number(
+            env.ledger().sequence() + UNPAUSE_TIMELOCK_LEDGERS,
+        );
+        client.unpause(&admin);
+
+        let result = client.request_access(&device_id, &user, &token_id, &1000i128);
+        assert!(result);
+        assert_eq!(token_client.balance(&owner), 950);
     }
 }
